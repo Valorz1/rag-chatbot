@@ -113,7 +113,7 @@ async def load_index_endpoint():
     async with app.state.lock:
         index = await asyncio.to_thread(load_existing_index)
         if index is None:
-            return {"success": False, "message": "No existing index found"}
+            return {"success": False, "message": "No saved documents found — try Rebuild instead"}
         app.state.chatbot = RAGChatbot(index, use_wikipedia=True)
         app.state.index_loaded = True
         return {"success": True, "message": "Index loaded", **_collection_stats()}
@@ -129,7 +129,7 @@ async def build_index_endpoint():
             raise HTTPException(status_code=500, detail=f"Index build failed: {e}")
 
         if index is None:
-            return {"success": False, "message": "Failed to build index (no documents?)"}
+            return {"success": False, "message": "Couldn't find any documents in the data folder"}
         app.state.chatbot = RAGChatbot(index, use_wikipedia=True)
         app.state.index_loaded = True
         return {"success": True, "message": "Index built", **_collection_stats()}
@@ -151,10 +151,12 @@ async def chat(req: ChatRequest):
     def event_stream():
         sources: list = []
         used_wiki = False
+        answer_text = ""
         try:
             for delta, _sources, _used_wiki in chatbot.stream(req.question, history, **kw):
                 sources = _sources
                 used_wiki = _used_wiki
+                answer_text += delta
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
             payload = {
                 "type": "done",
@@ -162,6 +164,10 @@ async def chat(req: ChatRequest):
                 "used_wikipedia": used_wiki,
             }
             yield f"data: {json.dumps(payload)}\n\n"
+            # Sent after "done" so the reader isn't kept waiting on an extra LLM call.
+            # No sources means "couldn't find it": nothing to build follow-ups on.
+            suggestions = chatbot.suggest_followups(req.question, answer_text) if sources else []
+            yield f"data: {json.dumps({'type': 'suggestions', 'suggestions': suggestions})}\n\n"
         except Exception as e:
             log.exception("Stream failed")
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"

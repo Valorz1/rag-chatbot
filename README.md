@@ -1,9 +1,10 @@
-# The Archive — RAG Chatbot
+# The Archive — The Encyclopedia of AI
 
-A local-first retrieval-augmented chatbot with a quietly opinionated UI. It
-answers from your own documents when it can, switches to Wikipedia when it
-can't, streams tokens as they're generated, and keeps a conversation thread
-that actually remembers what you were just talking about.
+A local-first retrieval-augmented chatbot presented as a growing encyclopedia
+article instead of a chat thread. Ask a question and it opens (or extends) an
+article: a title, a live infobox, an auto-built table of contents, numbered
+inline citations, and a References section at the bottom — answered from your
+own documents first, and from Wikipedia when your archive doesn't know.
 
 Everything runs on your machine — your model, your embeddings, your data.
 
@@ -11,17 +12,23 @@ Everything runs on your machine — your model, your embeddings, your data.
 
 ## Features
 
+- **Encyclopedia-style reading**, not a chat log. Each question you ask becomes a numbered *section* of a growing *article* — the article title, byline, and infobox live at the top; sections and their citations accumulate below.
+- **Live infobox** — voice, origin (local corpus / Wikipedia / mixed), section count, sources cited, best match score, and topic-anchor state, recomputed after every answer.
+- **Auto table of contents** once an article has two or more sections, linking down to each one.
+- **Numbered inline citations** — the model is prompted to cite `[1]`, `[2]`… against the retrieved chunks (or the single Wikipedia excerpt). Citations are deduplicated and renumbered globally across the whole article and link down to a **References** section with click-to-expand snippets.
+- **Search-first homepage** — a Wikipedia-style search bar, topic chips, a **Random topic** button, and a rotating **Did you know?** panel of AI history facts.
+- **New chat + History** — starting a new chat never destroys the old one: every article is auto-saved (in your browser's `localStorage`) as soon as it has an answer, and the nav's **History** list lets you jump back into any past article and keep extending it.
+- **Notebook** — pin any individual section (☆ Pin, next to Copy) into a personal, cross-article **Notebook** — a curated save-list independent of History, with a link back to the section's original article.
 - **Streaming end-to-end** — tokens render live via Server-Sent Events.
-- **Three personas** — *The Archivist*, *The Curator*, *The Analyst*. Switch from the topbar; each changes voice and the framing of fallback answers.
-- **Topic awareness** — the topic of conversation is tracked, displayed in the rail, and (optionally) enforced. Pronouns in follow-ups get resolved before retrieval, so "where did he die" actually pulls chunks about the *he* you were just discussing.
+- **Three personas** — *The Archivist*, *The Curator*, *The Analyst*. Switch from the nav; each changes voice and the framing of fallback answers.
+- **Topic awareness** — the article's topic is tracked and (optionally) enforced. Pronouns in follow-ups get resolved before retrieval, so "where did he die" actually pulls chunks about the *he* you were just discussing.
 - **Score-gated retrieval** — chunks below `SIMILARITY_CUTOFF` are dropped. If nothing survives, we go straight to Wikipedia instead of asking the LLM to hallucinate.
 - **`NOT_FOUND` sniffing** — the prompt asks the LLM to reply with a sentinel when the context isn't enough; we detect it mid-stream and silently switch to the Wikipedia fallback, never leaking the token.
-- **Real source citations** — every answer surfaces the retrieved chunks (file name + cosine score) in a click-to-expand rail panel.
 - **Markdown rendering** — proper headings, lists, code blocks, blockquotes, links — sanitized via DOMPurify.
-- **Copy + regenerate** per response. **Export** the whole conversation as Markdown.
-- **Keyboard-first**: `Enter` send · `Shift+Enter` newline · `Esc` clear input · `Ctrl/⌘+K` new conversation.
+- **Copy + pin** on any section, **regenerate** on the latest one. **Export** the whole article as Markdown, or **Print** it as a clean paper-styled page.
+- **Keyboard-first**: `Enter` send · `Shift+Enter` newline · `Esc` clear input · `Ctrl/⌘+K` new chat.
 - **Env-var overrides** for every knob in `src/config.py`.
-- **No mocks, no cloud, no telemetry.**
+- **No mocks, no cloud, no telemetry** — History and Notebook stay in your browser too; nothing is sent anywhere.
 
 ## Setup
 
@@ -42,7 +49,14 @@ Everything runs on your machine — your model, your embeddings, your data.
 
 First run downloads the embedding model (`BAAI/bge-small-en-v1.5`, ~130 MB) into
 the HuggingFace cache. The server auto-loads any existing index on startup;
-click **Build** in the rail to (re)index from `data/`.
+click **Rebuild** under Settings to (re)index from `data/`.
+
+### Tests
+
+Offline (no Ollama needed); the frontend checks need Node and are skipped without it:
+```
+python -m unittest discover -s tests -v
+```
 
 ## How it works
 
@@ -105,7 +119,7 @@ Every value in [`src/config.py`](src/config.py) is overridable via environment v
 | `CHUNK_SIZE` | `512` | Tokens per chunk |
 | `CHUNK_OVERLAP` | `50` | |
 | `SIMILARITY_TOP_K` | `5` | Chunks retrieved per query |
-| `SIMILARITY_CUTOFF` | `0.45` | Floor before falling back to Wikipedia |
+| `SIMILARITY_CUTOFF` | `0.6` | Floor before falling back to Wikipedia |
 | `MAX_HISTORY_TURNS` | `6` | Past turns shown to the LLM |
 | `CHROMA_PERSIST_DIR` | `./chromadb_data` | |
 | `WIKI_SUMMARY_CHARS` | `800` | Truncation for fallback summaries |
@@ -123,7 +137,8 @@ Every value in [`src/config.py`](src/config.py) is overridable via environment v
 
 With `stream: true`, `/chat` returns SSE events:
 - `{type: "delta", text: "..."}` — token deltas
-- `{type: "done", sources: [...], used_wikipedia: bool}` — final metadata
+- `{type: "done", sources: [...], used_wikipedia: bool}` — the answer is complete; the UI unlocks here. Each source is `{text, score, file, url}` — `url` is set for Wikipedia-derived sources and empty for local document chunks. Sources are numbered in the order they were given to the LLM, and the system prompt asks the model to cite them inline as `[1]`, `[2]`, etc.
+- `{type: "suggestions", suggestions: [...]}` — up to 2 follow-up questions, sent after `done` (empty when nothing was found)
 - `{type: "error", message: "..."}` — surfaced over the stream so the UI can show it
 
 ## Project layout
@@ -133,9 +148,11 @@ api.py              FastAPI server, lifespan, SSE streaming
 src/
   config.py         Env-overridable settings
   indexer.py        Build / load Chroma-backed index (clears old collection on rebuild)
-  chatbot.py        Personas, query rewriter, retrieval, score gating, Wikipedia fallback, streaming
+  chatbot.py        Personas, query rewriter, retrieval, score gating, inline citations, Wikipedia fallback, streaming
   wikipedia_tool.py Wikipedia API wrapper
-static/index.html   The Archive — UI (Fraunces + JetBrains Mono, markdown, sources, log)
+static/index.html   The Archive — encyclopedia-style UI: search-first home, live infobox,
+                     auto TOC, numbered citations, References, print stylesheet
+                     (Fraunces + JetBrains Mono, markdown via marked.js + DOMPurify)
 data/               Drop documents here
 chromadb_data/      Persisted vectors (auto-created, gitignored)
 ```

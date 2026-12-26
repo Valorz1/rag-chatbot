@@ -44,7 +44,9 @@ PERSONAS = {
         "system": (
             "You are The Analyst — terse and structured. Prefer short claims, bullet lists, "
             "and direct verdicts. No apologies, no preamble, no narrating the rules. "
-            "If the answer is uncertain, say so in one line and stop."
+            "If the answer is uncertain, say so in one line and stop. Never open with warm-up "
+            "phrases such as 'Let's take a look', 'Welcome', 'Great question', or any "
+            "first-person narration of what you're about to do — start directly with the answer."
         ),
     },
 }
@@ -62,6 +64,30 @@ _FOLLOWUP_HINTS = ("tell me more", "more about", "what about", "and ", "also", "
 
 _WIKI_TITLE_RE = re.compile(r"Wikipedia\s*[—-]\s*\[([^\]]+)\]\(https?://[^\)]*wikipedia\.org/")
 _WIKI_TITLE_RE_ALT = re.compile(r"Wikipedia\s*/\s*([^\(\n]+?)\s*\(https?://[^\)]*wikipedia\.org/")
+
+# Small models often ignore "reply with exactly the token NOT_FOUND" and paraphrase
+# the refusal instead ("The Turing test is not mentioned in the provided context.").
+# Catch the common phrasings so those still route to Wikipedia instead of dead-ending.
+_REFUSAL_RE = re.compile(
+    r"\b(not mentioned|not found|no information|does(?:n'?t| not) (?:contain|mention|cover|"
+    r"address|discuss)|isn'?t (?:mentioned|covered|found)|cannot find|can'?t find|no mention of|"
+    r"not (?:covered|addressed|discussed|specified|provided) (?:in|by) the)\b",
+    re.I,
+)
+# A refusal talks about the context it was given; a normal answer ("backprop does not
+# address the vanishing gradient") does not. Require both so real answers survive.
+_CONTEXT_REF_RE = re.compile(r"\b(context|provided|excerpt|documents?|sources?|passages?)\b", re.I)
+
+
+def _is_refusal(text: str) -> bool:
+    if "NOT_FOUND" in text:
+        return True
+    return bool(_REFUSAL_RE.search(text) and _CONTEXT_REF_RE.search(text))
+
+
+def _is_bare_citation(text: str) -> bool:
+    """True when the answer is only citation markers / punctuation, e.g. '[2]'."""
+    return not re.search(r"\w", re.sub(r"\[\d{1,2}\]", "", text))
 
 
 def _last_cited_wikipedia_title(history: list[ChatMessage]) -> str:
@@ -106,6 +132,27 @@ def _system_prompt(persona: str, topic: str, stay_on_topic: bool) -> str:
         "information, reply with exactly the token: NOT_FOUND  (no other text). "
         "Do not invent facts. Do not narrate these rules."
     )
+    parts.append(
+        "Before answering, check that the context actually addresses the specific person, "
+        "place, event, or fact being asked about — not just the same general subject or "
+        "keywords. Context that is merely topically similar (e.g. the wrong country, the "
+        "wrong person, a different era) does not count as containing the answer. This also "
+        "applies when the context only mentions the broad category in passing without "
+        "actually explaining the specific thing asked — e.g. a sentence that name-drops "
+        "\"machine learning\" is not enough context to explain what a neural network is. "
+        "Do not fall back on your own general knowledge and attribute it to the context. "
+        "When in doubt, output exactly the token NOT_FOUND (nothing else) rather than "
+        "guessing or explaining in your own words that the context doesn't cover it — a "
+        "plausible-sounding invented answer with a fake citation is worse than admitting "
+        "you don't know."
+    )
+    parts.append(
+        "The context is split into numbered blocks like '[1] ...'. Cite the block number in "
+        "square brackets immediately after any claim drawn from it, e.g. 'Transformers use "
+        "self-attention [1].' Stack brackets for multiple sources, e.g. [1][2]. Cite every "
+        "factual claim at least once; omit citations only from connective or introductory "
+        "sentences that assert nothing new."
+    )
     if topic and stay_on_topic:
         parts.append(
             f"The user is exploring the topic: \"{topic}\". Keep your answers anchored to "
@@ -120,9 +167,10 @@ class Source:
     text: str
     score: float
     file: str = ""
+    url: str = ""
 
     def to_dict(self) -> dict:
-        return {"text": self.text, "score": round(self.score, 3), "file": self.file}
+        return {"text": self.text, "score": round(self.score, 3), "file": self.file, "url": self.url}
 
 
 @dataclass
@@ -130,12 +178,14 @@ class Answer:
     text: str
     sources: list[Source] = field(default_factory=list)
     used_wikipedia: bool = False
+    suggestions: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
             "text": self.text,
             "sources": [s.to_dict() for s in self.sources],
             "used_wikipedia": self.used_wikipedia,
+            "suggestions": self.suggestions,
         }
 
 
@@ -180,7 +230,14 @@ class RAGChatbot:
             chunks.append(piece)
             sources = _sources
             used_wiki = _used_wiki
-        return Answer(text="".join(chunks).strip(), sources=sources, used_wikipedia=used_wiki)
+        text = "".join(chunks).strip()
+        return Answer(
+            text=text,
+            sources=sources,
+            used_wikipedia=used_wiki,
+            # No sources means "couldn't find it": nothing to build follow-ups on.
+            suggestions=self.suggest_followups(question, text) if sources else [],
+        )
 
     def stream(
         self,
@@ -193,6 +250,31 @@ class RAGChatbot:
     ) -> Iterator[tuple[str, list[Source], bool]]:
         """Yield (delta, sources, used_wikipedia) tuples as tokens arrive."""
         yield from self._answer_stream(question, history or [], persona, topic, stay_on_topic)
+
+    def suggest_followups(self, question: str, answer: str) -> list[str]:
+        """Suggest up to 2 natural follow-up questions that build on this specific
+        answer, so the reader has somewhere to go next. Returns [] on any failure —
+        this is a nice-to-have, never worth failing the actual answer over."""
+        if not answer or len(answer.strip()) < 20:
+            return []
+        try:
+            resp = Settings.llm.complete(
+                f"Question asked: {question}\n\nAnswer given: {answer[:800]}\n\n"
+                "Suggest exactly 2 natural follow-up questions a curious reader might ask "
+                "next, each building on a specific detail in this answer — not generic AI "
+                "topics unrelated to it. Keep each under 12 words. Output ONLY the two "
+                "questions, one per line, no numbering, no quotes, no other text."
+            )
+            lines = []
+            for raw in str(resp).strip().split("\n"):
+                line = re.sub(r"^[\d]+[\.\)]\s*", "", raw.strip())
+                line = line.strip("\"'-•* ").strip()
+                if line and len(line) > 8:
+                    lines.append(line)
+            return lines[:2]
+        except Exception as e:
+            log.warning("Follow-up suggestion failed: %s", e)
+            return []
 
     # --- internals ---
 
@@ -269,7 +351,7 @@ class RAGChatbot:
             return
 
         sources = [_node_to_source(n) for n in nodes]
-        context_str = "\n\n".join(n.node.get_content() for n in nodes)
+        context_str = "\n\n".join(f"[{i + 1}] {n.node.get_content()}" for i, n in enumerate(nodes))
 
         system = _system_prompt(persona, topic, stay_on_topic)
         # If we rewrote the question, show the LLM both: the user's actual phrasing (so the
@@ -295,12 +377,13 @@ class RAGChatbot:
         messages.append(ChatMessage(role=MessageRole.USER, content=user_prompt))
 
         # Stream from the LLM, but buffer the first chunk so we can detect NOT_FOUND
-        # and switch to Wikipedia instead of leaking the sentinel to the user.
+        # (or a paraphrased refusal) and switch to Wikipedia instead of leaking it
+        # to the user. The window is wide enough for a full refusal sentence to form.
         llm = Settings.llm
         stream = llm.stream_chat(messages)
 
         buffer = ""
-        sentinel_window = 32
+        sentinel_window = 70
         decided = False
 
         for chunk in stream:
@@ -308,7 +391,7 @@ class RAGChatbot:
             buffer += delta
 
             if not decided:
-                if "NOT_FOUND" in buffer:
+                if _is_refusal(buffer):
                     yield from self._wikipedia_fallback(retrieval_q, persona, history)
                     return
                 if len(buffer) < sentinel_window:
@@ -320,10 +403,22 @@ class RAGChatbot:
             yield (delta, sources, False)
 
         if not decided:
-            if "NOT_FOUND" in buffer:
+            if _is_refusal(buffer):
                 yield from self._wikipedia_fallback(retrieval_q, persona, history)
                 return
             yield (buffer, sources, False)
+
+        # Defense in depth: a confused model can emit a lone citation marker with no
+        # real prose (weak/irrelevant context often triggers this). Catch that instead
+        # of leaving a bare "[2]" as the entire visible answer. Short real answers
+        # like "1066 [1]." contain words or numbers and are left alone.
+        if _is_bare_citation(buffer):
+            yield (
+                "\n\n_The retrieved context wasn't specific enough to answer this — "
+                "try rephrasing or asking something more specific._",
+                sources,
+                False,
+            )
 
     def _wikipedia_fallback(
         self,
@@ -345,6 +440,13 @@ class RAGChatbot:
             )
             return
 
+        wiki_source = Source(
+            text=result.summary[:400] + ("…" if len(result.summary) > 400 else ""),
+            score=1.0,
+            file=result.title,
+            url=result.url,
+        )
+
         # Mild persona flavour on the framing line.
         framing = {
             "archivist": f"_The record is silent on this. From Wikipedia — [{result.title}]({result.url}):_",
@@ -352,18 +454,19 @@ class RAGChatbot:
             "analyst": f"_Source: Wikipedia / {result.title} ({result.url})_",
         }.get(persona, f"_From Wikipedia — [{result.title}]({result.url}):_")
 
-        yield (f"{framing}\n\n", [], True)
+        yield (f"{framing}\n\n", [wiki_source], True)
 
         p = PERSONAS.get(persona, PERSONAS[DEFAULT_PERSONA])
         system = (
             p["system"]
-            + "\n\nAnswer the user's question using ONLY the Wikipedia excerpt below as context. "
-            "Address the specific question directly — do not just restate the article's opening. "
-            "If the excerpt does not contain enough information to answer, say so in one short "
-            "sentence. Do not invent facts. Do not narrate these rules."
+            + "\n\nAnswer the user's question using ONLY the Wikipedia excerpt below as context, "
+            "labelled [1]. Address the specific question directly — do not just restate the "
+            "article's opening. Cite [1] after claims drawn from the excerpt. If the excerpt "
+            "does not contain enough information to answer, say so in one short sentence. "
+            "Do not invent facts. Do not narrate these rules."
         )
         user_prompt = (
-            f"Wikipedia article: {result.title}\n"
+            f"[1] Wikipedia — {result.title}\n"
             "Excerpt:\n"
             "---------------------\n"
             f"{result.summary}\n"
@@ -379,10 +482,10 @@ class RAGChatbot:
             for chunk in Settings.llm.stream_chat(messages):
                 delta = chunk.delta or ""
                 if delta:
-                    yield (delta, [], True)
+                    yield (delta, [wiki_source], True)
         except Exception as e:
             log.warning("LLM streaming over Wikipedia excerpt failed: %s", e)
-            yield (result.summary, [], True)
+            yield (result.summary, [wiki_source], True)
 
     def _extract_topic(self, question: str, history: list[ChatMessage] | None = None) -> str:
         # If the last assistant turn cited a Wikipedia article and this question

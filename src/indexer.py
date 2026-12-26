@@ -85,7 +85,7 @@ def create_index(data_path: str | None = None, *, reset: bool = True) -> VectorS
         try:
             client.delete_collection(config.CHROMA_COLLECTION_NAME)
             log.info("Dropped existing collection %s", config.CHROMA_COLLECTION_NAME)
-        except (ValueError, Exception):  # chroma raises NotFoundError or ValueError depending on version
+        except Exception:  # chroma raises NotFoundError or ValueError depending on version
             pass
 
     collection = client.get_or_create_collection(config.CHROMA_COLLECTION_NAME)
