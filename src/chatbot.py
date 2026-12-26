@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.base.llms.types import ChatMessage, MessageRole
@@ -77,6 +77,26 @@ _REFUSAL_RE = re.compile(
 # A refusal talks about the context it was given; a normal answer ("backprop does not
 # address the vanishing gradient") does not. Require both so real answers survive.
 _CONTEXT_REF_RE = re.compile(r"\b(context|provided|excerpt|documents?|sources?|passages?)\b", re.I)
+
+
+# Words that say what kind of answer is wanted, not what it is about.
+_QUESTION_WORDS = frozenset(
+    "a about an and are at be by date did do does for from he her his how in is it me of on "
+    "or she tell that the their they this to was were what when where which who whom whose "
+    "why with year".split()
+)
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.lower()))
+
+
+# A reply about not knowing, offered where a Wikipedia title was asked for.
+_NOT_A_TITLE_RE = re.compile(
+    r"^(i (could|can|do|did|am|have)\b|i'm\b|i (couldn|can|don|didn)'t|sorry\b|unfortunately\b|"
+    r"there (is|are) no\b)",
+    re.I,
+)
 
 
 def _is_refusal(text: str) -> bool:
@@ -219,6 +239,7 @@ class RAGChatbot:
         persona: str = DEFAULT_PERSONA,
         topic: str = "",
         stay_on_topic: bool = False,
+        cancelled: Callable[[], bool] = lambda: False,
     ) -> Answer:
         """Non-streaming answer."""
         chunks: list[str] = []
@@ -236,7 +257,7 @@ class RAGChatbot:
             sources=sources,
             used_wikipedia=used_wiki,
             # No sources means "couldn't find it": nothing to build follow-ups on.
-            suggestions=self.suggest_followups(question, text) if sources else [],
+            suggestions=self.suggest_followups(question, text, cancelled) if sources else [],
         )
 
     def stream(
@@ -251,22 +272,33 @@ class RAGChatbot:
         """Yield (delta, sources, used_wikipedia) tuples as tokens arrive."""
         yield from self._answer_stream(question, history or [], persona, topic, stay_on_topic)
 
-    def suggest_followups(self, question: str, answer: str) -> list[str]:
+    def suggest_followups(
+        self, question: str, answer: str, cancelled: Callable[[], bool] = lambda: False
+    ) -> list[str]:
         """Suggest up to 2 natural follow-up questions that build on this specific
         answer, so the reader has somewhere to go next. Returns [] on any failure —
-        this is a nice-to-have, never worth failing the actual answer over."""
-        if not answer or len(answer.strip()) < 20:
+        this is a nice-to-have, never worth failing the actual answer over.
+
+        ``cancelled`` is polled between tokens: once true, the stream is closed so
+        Ollama stops generating and is free for the reader's next question."""
+        if cancelled() or not answer or len(answer.strip()) < 20:
             return []
         try:
-            resp = Settings.llm.complete(
+            stream = Settings.llm.stream_complete(
                 f"Question asked: {question}\n\nAnswer given: {answer[:800]}\n\n"
                 "Suggest exactly 2 natural follow-up questions a curious reader might ask "
                 "next, each building on a specific detail in this answer — not generic AI "
                 "topics unrelated to it. Keep each under 12 words. Output ONLY the two "
                 "questions, one per line, no numbering, no quotes, no other text."
             )
+            text = ""
+            for chunk in stream:
+                if cancelled():
+                    stream.close()
+                    return []
+                text += chunk.delta or ""
             lines = []
-            for raw in str(resp).strip().split("\n"):
+            for raw in text.strip().split("\n"):
                 line = re.sub(r"^[\d]+[\.\)]\s*", "", raw.strip())
                 line = line.strip("\"'-•* ").strip()
                 if line and len(line) > 8:
@@ -282,7 +314,16 @@ class RAGChatbot:
         if self._retriever is None:
             return []
         nodes = self._retriever.retrieve(question)
-        return self._postproc.postprocess_nodes(nodes)
+        passed = self._postproc.postprocess_nodes(nodes)
+        if passed:
+            return passed
+        terms = _words(question) - _QUESTION_WORDS
+        if len(terms) < 2:
+            return []
+        return [
+            n for n in nodes
+            if (n.score or 0) >= config.LEXICAL_MATCH_FLOOR and terms <= _words(n.node.get_content())
+        ]
 
     def _rewrite_question(
         self, question: str, history: list[ChatMessage], topic: str
@@ -433,8 +474,10 @@ class RAGChatbot:
         topic = self._extract_topic(question, history or [])
         result = self.wiki_tool.search(topic)
         if not result.found:
+            # The topic is the whole question when no title could be extracted: don't echo it.
+            subject = "that" if topic == question.strip("?!. ") else f"**{topic}**"
             yield (
-                f"I couldn't find information about **{topic}** in the documents or on Wikipedia.",
+                f"I couldn't find information about {subject} in the documents or on Wikipedia.",
                 [],
                 True,
             )
@@ -514,7 +557,10 @@ class RAGChatbot:
                 "Title:"
             )
             t = str(resp).strip().strip('"\'').strip(".?!")
-            return t or question.strip("?!. ")
+            # Small models sometimes reply with a sentence instead of a title.
+            if not t or len(t) > 80 or "\n" in t or _NOT_A_TITLE_RE.search(t) or _is_refusal(t):
+                return question.strip("?!. ")
+            return t
         except Exception as e:
             log.warning("Topic extraction failed, using raw question: %s", e)
             return question.strip("?!. ")
@@ -524,8 +570,16 @@ def build_history(messages: Iterable[dict]) -> list[ChatMessage]:
     out: list[ChatMessage] = []
     for m in messages:
         role = m.get("role", "user")
+        content = m.get("content", "")
+        if not content.strip():
+            continue
         if role == "user":
-            out.append(ChatMessage(role=MessageRole.USER, content=m.get("content", "")))
+            out.append(ChatMessage(role=MessageRole.USER, content=content))
         elif role in ("assistant", "ai", "bot"):
-            out.append(ChatMessage(role=MessageRole.ASSISTANT, content=m.get("content", "")))
+            # A failed request is not an answer: drop it and the question it failed on.
+            if content.startswith("**Error:**"):
+                if out and out[-1].role == MessageRole.USER:
+                    out.pop()
+                continue
+            out.append(ChatMessage(role=MessageRole.ASSISTANT, content=content))
     return out

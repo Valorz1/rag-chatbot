@@ -27,12 +27,16 @@ DATA_DIR = os.getenv("DATA_DIR", str(PROJECT_ROOT / "data"))
 
 # Retrieval
 SIMILARITY_TOP_K = int(os.getenv("SIMILARITY_TOP_K", "5"))
-# Cosine-similarity floor for a chunk to count as "relevant".
+# Score floor for a chunk to count as "relevant". The score is Chroma's exp(-squared L2
+# distance), not cosine: for these normalized embeddings 0.6 is a cosine of about 0.745.
 # Below this, we treat the local index as not knowing and fall back to Wikipedia.
 # 0.45 let through too much topically-adjacent noise (e.g. an unrelated "first king"
 # chunk scoring 0.48-0.58 against a "first king of France" query) — raised based on
 # measured scores where genuine matches ran ~0.65-0.67 and false positives ~0.48-0.58.
 SIMILARITY_CUTOFF = float(os.getenv("SIMILARITY_CUTOFF", "0.6"))
+# Below the cutoff, a chunk still counts if it contains every meaningful word of the
+# question and scores at least this.
+LEXICAL_MATCH_FLOOR = float(os.getenv("LEXICAL_MATCH_FLOOR", "0.5"))
 
 # Chat
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "6"))

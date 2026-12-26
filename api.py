@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import iterate_in_threadpool
 
 from src import config
 from src.chatbot import DEFAULT_PERSONA, PERSONAS, RAGChatbot, build_history
@@ -22,6 +24,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("rag.api")
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Follow-up suggestions are optional: a newer question cancels older ones.
+_request_ids = itertools.count(1)
+_latest_request = 0
 
 
 def _collection_stats() -> dict:
@@ -137,15 +143,20 @@ async def build_index_endpoint():
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
+    global _latest_request
     chatbot: RAGChatbot | None = app.state.chatbot
     if chatbot is None:
         raise HTTPException(status_code=409, detail="Index not loaded")
 
     history = build_history([m.model_dump() for m in req.history])
     kw = {"persona": req.persona, "topic": req.topic, "stay_on_topic": req.stay_on_topic}
+    request_id = _latest_request = next(_request_ids)
+
+    def superseded() -> bool:
+        return _latest_request != request_id
 
     if not req.stream:
-        answer = await asyncio.to_thread(chatbot.query, req.question, history, **kw)
+        answer = await asyncio.to_thread(chatbot.query, req.question, history, cancelled=superseded, **kw)
         return answer.to_dict()
 
     def event_stream():
@@ -166,14 +177,25 @@ async def chat(req: ChatRequest):
             yield f"data: {json.dumps(payload)}\n\n"
             # Sent after "done" so the reader isn't kept waiting on an extra LLM call.
             # No sources means "couldn't find it": nothing to build follow-ups on.
-            suggestions = chatbot.suggest_followups(req.question, answer_text) if sources else []
+            suggestions = (
+                chatbot.suggest_followups(req.question, answer_text, superseded) if sources else []
+            )
             yield f"data: {json.dumps({'type': 'suggestions', 'suggestions': suggestions})}\n\n"
         except Exception as e:
             log.exception("Stream failed")
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
+    async def body():
+        events = event_stream()
+        try:
+            async for event in iterate_in_threadpool(events):
+                yield event
+        finally:
+            # On a dropped connection, stop the LLM now rather than at garbage collection.
+            events.close()
+
     return StreamingResponse(
-        event_stream(),
+        body(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

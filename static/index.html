@@ -1347,10 +1347,16 @@
 
         function applyCitations(html, map, refByNum) {
             if (!map || !Object.keys(map).length) return html;
-            // Leave <pre>/<code> untouched, and skip indexing like tensor[1] (a
-            // citation never directly follows a letter or digit).
-            return html.replace(/(<(pre|code)\b[^>]*>[\s\S]*?<\/\2>)|(?<!\w)\[(\d{1,2})\](?!\()/g, (m, code, _tag, n) => {
-                if (code) return code;
+            // Code, $math$ and tags are left alone. A bracket glued to a name or symbol
+            // (matrix[1], σ[1], f(x)[1]) or following an operator (x = [1]) is notation,
+            // so a citation needs a space or punctuation before it.
+            const re = /(<(pre|code)\b[^>]*>[\s\S]*?<\/\2>|<[^>]*>|\$\$[\s\S]*?\$\$|\$(?!\s)[^$<\n]*(?<!\s)\$(?!\d))|(?<![\p{L}\p{M}\p{N}_\]\[\}]|[\p{L}\p{N}_]\([^()<>]*\)|[=+*\/^{]\s*)((?:\[\d{1,2}\])+)(?!\()/gu;
+            return html.replace(re, (m, skip, _tag, run) => {
+                if (skip) return skip;
+                return run.replace(/\[(\d{1,2})\]/g, (c, n) => cite(c, n));
+            });
+
+            function cite(m, n) {
                 const g = map[Number(n)];
                 if (!g) return m;
                 const ref = refByNum && refByNum[g];
@@ -1359,7 +1365,7 @@
                     return `<sup class="cite"><a href="${escapeHtml(ref.url)}" target="_blank" rel="noopener" title="Source: ${label}">${g}</a></sup>`;
                 }
                 return `<sup class="cite"><a href="#ref-${g}" title="Jump to reference">${g}</a></sup>`;
-            });
+            }
         }
 
         const TOPIC_CHIPS = [
@@ -1722,8 +1728,8 @@
                     toast("Documents ready.", "ok");
                     logEntry("OK", "rebuild complete", "ok");
                 } else {
-                    toast(d.message, "err");
-                    logEntry("ERR", d.message || "build failed", "err");
+                    toast(d.message || d.detail || "Rebuild failed", "err");
+                    logEntry("ERR", d.message || d.detail || "build failed", "err");
                 }
             } catch (e) {
                 toast("Server unreachable: " + e.message, "err");
@@ -1748,9 +1754,10 @@
         function buildHistoryPayload(excludeTurnId) {
             const out = [];
             for (const t of state.turns) {
-                if (t.id === excludeTurnId) continue;
+                // Failed or unfinished turns are not conversation: send neither half.
+                if (t.id === excludeTurnId || t.error || t.status !== "done" || !t.markdown) continue;
                 out.push({ role: "user", content: t.question });
-                if (t.markdown) out.push({ role: "assistant", content: t.markdown });
+                out.push({ role: "assistant", content: t.markdown });
             }
             return out;
         }
@@ -2066,16 +2073,19 @@
                                 if (!state.sending) persistCurrentArticle();
                             }
                         } else if (payload.type === "error") {
-                            turn.markdown = "**Error:** " + payload.message;
-                            turn.error = true;
+                            // After "done" the answer is complete and stays valid.
+                            if (!finished) {
+                                turn.markdown = "**Error:** " + payload.message;
+                                turn.error = true;
+                            }
                             logEntry("ERR", payload.message, "err");
-                            if (finished) { rebuildArticle(); persistCurrentArticle(); }
                         }
                     }
                 }
+                if (!finished && !turn.error) throw new Error("connection closed before the answer finished");
             } catch (e) {
                 if (!finished) {
-                    turn.markdown = turn.markdown || ("**Error:** " + e.message);
+                    turn.markdown += (turn.markdown ? "\n\n" : "") + "**Error:** " + e.message;
                     turn.error = true;
                 }
                 logEntry("ERR", "request failed: " + e.message, "err");

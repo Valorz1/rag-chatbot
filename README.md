@@ -58,6 +58,11 @@ Offline (no Ollama needed); the frontend checks need Node and are skipped withou
 python -m unittest discover -s tests -v
 ```
 
+Against the real model (needs Ollama and network; uses a temporary index):
+```
+RUN_OLLAMA_TESTS=1 python -m unittest tests.test_integration_ollama -v
+```
+
 ## How it works
 
 ```
@@ -119,7 +124,8 @@ Every value in [`src/config.py`](src/config.py) is overridable via environment v
 | `CHUNK_SIZE` | `512` | Tokens per chunk |
 | `CHUNK_OVERLAP` | `50` | |
 | `SIMILARITY_TOP_K` | `5` | Chunks retrieved per query |
-| `SIMILARITY_CUTOFF` | `0.6` | Floor before falling back to Wikipedia |
+| `SIMILARITY_CUTOFF` | `0.6` | Score floor (`exp(-distance)`) before falling back to Wikipedia |
+| `LEXICAL_MATCH_FLOOR` | `0.5` | Lower floor for chunks containing every meaningful word of the question |
 | `MAX_HISTORY_TURNS` | `6` | Past turns shown to the LLM |
 | `CHROMA_PERSIST_DIR` | `./chromadb_data` | |
 | `WIKI_SUMMARY_CHARS` | `800` | Truncation for fallback summaries |
@@ -132,13 +138,13 @@ Every value in [`src/config.py`](src/config.py) is overridable via environment v
 | `GET` | `/status` | `{status, index_loaded, model, documents, chunks}` |
 | `GET` | `/personas` | List of available personas + the default |
 | `POST` | `/load-index` | Load the persisted index from disk |
-| `POST` | `/build-index` | Drop + rebuild the collection from `data/` |
+| `POST` | `/build-index` | Rebuild from `data/`; the old index stays if the rebuild fails |
 | `POST` | `/chat` | `{question, history?, stream?, persona?, topic?, stay_on_topic?}` |
 
 With `stream: true`, `/chat` returns SSE events:
 - `{type: "delta", text: "..."}` — token deltas
 - `{type: "done", sources: [...], used_wikipedia: bool}` — the answer is complete; the UI unlocks here. Each source is `{text, score, file, url}` — `url` is set for Wikipedia-derived sources and empty for local document chunks. Sources are numbered in the order they were given to the LLM, and the system prompt asks the model to cite them inline as `[1]`, `[2]`, etc.
-- `{type: "suggestions", suggestions: [...]}` — up to 2 follow-up questions, sent after `done` (empty when nothing was found)
+- `{type: "suggestions", suggestions: [...]}` — up to 2 follow-up questions, sent after `done` (empty when nothing was found, or when a newer question arrived first)
 - `{type: "error", message: "..."}` — surfaced over the stream so the UI can show it
 
 ## Project layout
@@ -147,7 +153,7 @@ With `stream: true`, `/chat` returns SSE events:
 api.py              FastAPI server, lifespan, SSE streaming
 src/
   config.py         Env-overridable settings
-  indexer.py        Build / load Chroma-backed index (clears old collection on rebuild)
+  indexer.py        Build / load Chroma-backed index (rebuilds swap in only after validation)
   chatbot.py        Personas, query rewriter, retrieval, score gating, inline citations, Wikipedia fallback, streaming
   wikipedia_tool.py Wikipedia API wrapper
 static/index.html   The Archive — encyclopedia-style UI: search-first home, live infobox,

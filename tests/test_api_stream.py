@@ -17,7 +17,7 @@ class FakeBot:
         yield ("Paris ", self.sources, False)
         yield ("[1].", self.sources, False)
 
-    def suggest_followups(self, question, answer):
+    def suggest_followups(self, question, answer, cancelled):
         self.suggest_called = True
         return ["Why Paris?", "What came before?"]
 
