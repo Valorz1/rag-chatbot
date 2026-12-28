@@ -237,10 +237,26 @@ class SafeRebuild(unittest.TestCase):
         self.assert_old_index_survives()
 
     def test_success_swaps_and_old_handle_keeps_working(self):
+        client = indexer._chroma_client()
+        old_name = config.CHROMA_COLLECTION_NAME
+        old_collection_id = client.get_collection(old_name).id
         old = indexer.load_existing_index()
         indexer.create_index()
         self.assertEqual(self.files(), {"old.txt", "new.txt"})
-        self.assertTrue(old.as_retriever().retrieve("document"))
+        self.assertEqual(client.get_collection(old_name).id, old_collection_id)
+        old_nodes = old.as_retriever().retrieve("old document")
+        self.assertTrue(any("old document" in node.get_content() for node in old_nodes))
+        self.assertFalse(any("new document" in node.get_content() for node in old_nodes))
+
+    def test_collection_stats_follow_two_rebuilds(self):
+        self.assertEqual(api._collection_stats(), {"chunks": 1, "documents": 1})
+
+        indexer.create_index()
+        self.assertEqual(api._collection_stats(), {"chunks": 2, "documents": 2})
+
+        (self.data / "third.txt").write_text("the third document")
+        indexer.create_index()
+        self.assertEqual(api._collection_stats(), {"chunks": 3, "documents": 3})
 
     def test_interrupted_swap_is_recovered_on_load(self):
         col = indexer._chroma_client().get_collection(config.CHROMA_COLLECTION_NAME)

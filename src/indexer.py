@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import chromadb
 from llama_index.core import (
@@ -45,9 +47,59 @@ def setup_llm_and_embeddings() -> None:
     _settings_configured = True
 
 
-def _chroma_client() -> chromadb.PersistentClient:
-    Path(config.CHROMA_PERSIST_DIR).mkdir(parents=True, exist_ok=True)
-    return chromadb.PersistentClient(path=config.CHROMA_PERSIST_DIR)
+def _state_path() -> Path:
+    return Path(config.CHROMA_PERSIST_DIR) / "active-index.json"
+
+
+def _read_store_state() -> dict | None:
+    path = _state_path()
+    if not path.exists():
+        return None
+
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise RuntimeError(f"Invalid index state in {path}")
+    for key in ("active", "previous"):
+        store_id = state.get(key)
+        if store_id is None and key == "previous":
+            continue
+        if store_id == "root":
+            continue
+        try:
+            if UUID(hex=store_id).hex != store_id:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Invalid index state in {path}") from exc
+    return state
+
+
+def _store_path(store_id: str) -> Path:
+    root = Path(config.CHROMA_PERSIST_DIR)
+    if store_id == "root":
+        return root
+    return root / "_indexes" / store_id
+
+
+def _write_store_state(active: str, previous: str | None) -> None:
+    path = _state_path()
+    temporary_path = path.with_name(f"{path.stem}.{uuid4().hex}.tmp")
+    try:
+        temporary_path.write_text(
+            json.dumps({"active": active, "previous": previous}),
+            encoding="utf-8",
+        )
+        temporary_path.replace(path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _chroma_client(persist_dir: Path | None = None) -> chromadb.PersistentClient:
+    path = persist_dir or _store_path(
+        (_read_store_state() or {}).get("active", "root")
+    )
+    path.mkdir(parents=True, exist_ok=True)
+    return chromadb.PersistentClient(path=str(path))
 
 
 def _data_files(data_path: str) -> list[Path]:
@@ -92,9 +144,9 @@ def _previous_name() -> str:
 def create_index(data_path: str | None = None) -> VectorStoreIndex | None:
     """Build (or rebuild) the index from the data directory.
 
-    The new index is built and validated in a staging collection, then swapped in.
-    On any failure the current index is left as it was. The replaced index is kept
-    until the next rebuild, so queries already running against it still work.
+    Each index generation has an isolated Chroma store. The active-store pointer
+    changes only after the new index is validated, leaving existing handles on
+    their original store until the next rebuild.
     """
     data_path = data_path or config.DATA_DIR
     setup_llm_and_embeddings()
@@ -103,9 +155,15 @@ def create_index(data_path: str | None = None) -> VectorStoreIndex | None:
     if not documents:
         return None
 
-    client = _chroma_client()
-    staging_name = f"{config.CHROMA_COLLECTION_NAME}_staging"
-    _drop_collection(client, staging_name)  # left over from an interrupted build
+    state = _read_store_state()
+    current_store_id = state["active"] if state is not None else "root"
+    current_client = _chroma_client(_store_path(current_store_id))
+    current = _get_collection(current_client, config.CHROMA_COLLECTION_NAME)
+    previous_store_id = state.get("previous") if state is not None else None
+
+    new_store_id = uuid4().hex
+    client = _chroma_client(_store_path(new_store_id))
+    staging_name = config.CHROMA_COLLECTION_NAME
     staging = client.create_collection(staging_name)
     try:
         storage_context = StorageContext.from_defaults(
@@ -121,40 +179,37 @@ def create_index(data_path: str | None = None) -> VectorStoreIndex | None:
         indexed = {m.get("file_name") for m in staging.get(include=["metadatas"])["metadatas"]}
         if not expected or not expected <= indexed:
             raise RuntimeError(f"new index is incomplete; missing: {sorted(expected - indexed) or 'all'}")
-        _swap_in(client, staging)
+
+        vector_count = staging.count()
+        if previous_store_id is not None and previous_store_id != current_store_id:
+            previous_client = _chroma_client(_store_path(previous_store_id))
+            _drop_collection(previous_client, config.CHROMA_COLLECTION_NAME)
+        _write_store_state(
+            new_store_id,
+            current_store_id if current is not None else None,
+        )
     except BaseException:
         _drop_collection(client, staging_name)
         raise
 
-    log.info("Index built (%d vectors)", staging.count())
+    log.info("Index built (%d vectors)", vector_count)
     return index
-
-
-def _swap_in(client, staging) -> None:
-    current = _get_collection(client, config.CHROMA_COLLECTION_NAME)
-    if current is not None:
-        _drop_collection(client, _previous_name())
-        current.modify(name=_previous_name())
-    try:
-        staging.modify(name=config.CHROMA_COLLECTION_NAME)
-    except BaseException:
-        if current is not None:
-            current.modify(name=config.CHROMA_COLLECTION_NAME)
-        raise
 
 
 def load_existing_index() -> VectorStoreIndex | None:
     """Load a previously persisted index, or return None if none exists."""
-    chroma_path = Path(config.CHROMA_PERSIST_DIR)
+    state = _read_store_state()
+    store_id = state["active"] if state is not None else "root"
+    chroma_path = _store_path(store_id)
     if not chroma_path.exists() or not any(chroma_path.iterdir()):
         return None
 
     setup_llm_and_embeddings()
 
-    client = _chroma_client()
+    client = _chroma_client(chroma_path)
     collection = _get_collection(client, config.CHROMA_COLLECTION_NAME)
     if collection is None:
-        # The process died between the two renames of a swap: restore the old index.
+        # Recover legacy indexes interrupted during the old two-rename swap.
         collection = _get_collection(client, _previous_name())
         if collection is not None:
             collection.modify(name=config.CHROMA_COLLECTION_NAME)

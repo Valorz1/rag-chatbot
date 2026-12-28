@@ -9,7 +9,6 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import chromadb
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
@@ -19,7 +18,7 @@ from starlette.staticfiles import StaticFiles
 
 from src import config
 from src.chatbot import DEFAULT_PERSONA, PERSONAS, RAGChatbot, build_history
-from src.indexer import create_index, load_existing_index
+from src.indexer import _chroma_client, create_index, load_existing_index
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("rag.api")
@@ -34,7 +33,7 @@ _latest_request = 0
 def _collection_stats() -> dict:
     """Return {chunks, documents} from the persisted Chroma collection if it exists."""
     try:
-        client = chromadb.PersistentClient(path=config.CHROMA_PERSIST_DIR)
+        client = _chroma_client()
         col = client.get_collection(config.CHROMA_COLLECTION_NAME)
         chunks = col.count()
         metas = col.get(include=["metadatas"]).get("metadatas") or []

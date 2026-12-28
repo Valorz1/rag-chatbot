@@ -127,7 +127,7 @@ Every value in [`src/config.py`](src/config.py) is overridable via environment v
 | `SIMILARITY_CUTOFF` | `0.6` | Score floor (`exp(-distance)`) before falling back to Wikipedia |
 | `LEXICAL_MATCH_FLOOR` | `0.5` | Lower floor for chunks containing every meaningful word of the question |
 | `MAX_HISTORY_TURNS` | `6` | Past turns shown to the LLM |
-| `CHROMA_PERSIST_DIR` | `./chromadb_data` | |
+| `CHROMA_PERSIST_DIR` | `./chromadb_data` | Root for isolated index-generation stores |
 | `WIKI_SUMMARY_CHARS` | `800` | Truncation for fallback summaries |
 
 ## API
@@ -153,7 +153,7 @@ With `stream: true`, `/chat` returns SSE events:
 api.py              FastAPI server, lifespan, SSE streaming
 src/
   config.py         Env-overridable settings
-  indexer.py        Build / load Chroma-backed index (rebuilds swap in only after validation)
+  indexer.py        Build / load isolated Chroma generations (activate only after validation)
   chatbot.py        Personas, query rewriter, retrieval, score gating, inline citations, Wikipedia fallback, streaming
   wikipedia_tool.py Wikipedia API wrapper
 static/index.html   The Archive — encyclopedia-style UI: search-first home, live infobox,
