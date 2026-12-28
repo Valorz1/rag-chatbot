@@ -158,7 +158,10 @@ src/
   wikipedia_tool.py Wikipedia API wrapper
 static/index.html   The Archive — encyclopedia-style UI: search-first home, live infobox,
                      auto TOC, numbered citations, References, print stylesheet
-                     (Fraunces + JetBrains Mono, markdown via marked.js + DOMPurify)
+static/css/styles.css
+                     Page styles (Fraunces + JetBrains Mono)
+static/js/app.js     Chat, history, notebook, streaming, and citation behavior
+                     (markdown via marked.js + DOMPurify)
 data/               Drop documents here
 chromadb_data/      Persisted vectors (auto-created, gitignored)
 ```

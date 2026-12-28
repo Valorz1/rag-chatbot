@@ -10,11 +10,12 @@ import unittest
 from pathlib import Path
 
 HTML = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text(encoding="utf-8")
+SCRIPT = (Path(__file__).resolve().parent.parent / "static" / "js" / "app.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
 
 
 def extract(name):
-    m = re.search(rf"^( +)function {name}\(.*?^\1\}}$", HTML, re.S | re.M)
+    m = re.search(rf"^( +)function {name}\(.*?^\1\}}$", SCRIPT, re.S | re.M)
     assert m, f"function {name} not found in index.html"
     return m.group(0)
 
@@ -26,9 +27,8 @@ def run_node(code):
 @unittest.skipUnless(NODE, "node not installed")
 class Frontend(unittest.TestCase):
     def test_page_script_has_no_syntax_errors(self):
-        script = HTML.split("<script>")[1].split("</script>")[0]
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
-            f.write(script)
+            f.write(SCRIPT)
         try:
             r = subprocess.run([NODE, "--check", f.name], capture_output=True, text=True, encoding="utf-8", timeout=30)
         finally:
